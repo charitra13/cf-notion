@@ -7,48 +7,76 @@ import type { Env, SmsWebhookPayload } from "./types";
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const requestId = crypto.randomUUID();
 
     if (request.method !== "POST") {
+      console.log("request rejected", { requestId, path: url.pathname, reason: "method_not_allowed" });
       return json({ ok: false, error: "not_found" }, 404);
     }
 
     try {
-      if (url.pathname === "/webhook/sms") return handleSmsWebhook(request, env);
-      if (url.pathname === "/webhook/notion") return handleNotionWebhook(request, env);
+      if (url.pathname === "/webhook/sms") return handleSmsWebhook(request, env, requestId);
+      if (url.pathname === "/webhook/notion") return handleNotionWebhook(request, env, requestId);
+      console.log("request rejected", { requestId, path: url.pathname, reason: "unknown_path" });
       return json({ ok: false, error: "not_found" }, 404);
-    } catch {
+    } catch (error) {
+      console.error("request failed", {
+        requestId,
+        path: url.pathname,
+        error: error instanceof Error ? error.message : "unknown_error"
+      });
       return json({ ok: false, error: "internal_error" }, 500);
     }
   }
 };
 
-async function handleSmsWebhook(request: Request, env: Env): Promise<Response> {
+async function handleSmsWebhook(request: Request, env: Env, requestId: string): Promise<Response> {
   if (request.headers.get("X-Webhook-Secret") !== env.WEBHOOK_SECRET) {
+    console.log("sms webhook rejected", { requestId, reason: "unauthorized" });
     return json({ ok: false, error: "unauthorized" }, 401);
   }
 
   const payload = await readJson(request);
   if (!isSmsWebhookPayload(payload)) {
+    console.log("sms webhook rejected", { requestId, reason: "bad_request" });
     return json({ ok: false, error: "bad_request" }, 400);
   }
 
+  console.log("sms webhook received", {
+    requestId,
+    sender: payload.sender,
+    messageLength: payload.message.length
+  });
+
   const parsed = parseBankSms(payload);
   if (parsed.ignored) {
+    console.log("sms webhook ignored", { requestId, reason: parsed.reason });
     return json({ ok: true });
   }
 
   const rules = await getMerchantRules(env);
   const transaction = applyMerchantRules(parsed, rules);
   await createTransaction(env, transaction);
+  console.log("transaction created", {
+    requestId,
+    type: transaction.type,
+    amount: transaction.amount,
+    paymentSource: transaction.paymentSource,
+    category: transaction.category,
+    budgetCategory: transaction.budgetCategory,
+    ambiguous: transaction.ambiguous,
+    ambiguityReasons: transaction.ambiguityReasons
+  });
 
   return json({ ok: true });
 }
 
-async function handleNotionWebhook(request: Request, env: Env): Promise<Response> {
+async function handleNotionWebhook(request: Request, env: Env, requestId: string): Promise<Response> {
   const rawBody = await request.text();
   const payload = safeJsonParse(rawBody);
 
   if (isVerificationPayload(payload)) {
+    console.log("notion webhook verification received", { requestId });
     return json({ ok: true });
   }
 
@@ -57,10 +85,14 @@ async function handleNotionWebhook(request: Request, env: Env): Promise<Response
     const verified = signature
       ? await verifyNotionSignature(rawBody, signature, env.NOTION_WEBHOOK_VERIFICATION_TOKEN)
       : false;
-    if (!verified) return json({ ok: false, error: "unauthorized" }, 401);
+    if (!verified) {
+      console.log("notion webhook rejected", { requestId, reason: "invalid_signature" });
+      return json({ ok: false, error: "unauthorized" }, 401);
+    }
   }
 
   await invalidateMerchantRules(env);
+  console.log("merchant rules cache invalidated", { requestId });
   return json({ ok: true });
 }
 
